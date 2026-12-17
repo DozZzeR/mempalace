@@ -11,7 +11,7 @@ import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import mcp_server
 
@@ -119,6 +119,14 @@ def _call_tool(name: str, arguments: dict[str, Any]) -> tuple[HTTPStatus, Any]:
         return HTTPStatus.OK, response.get("result")
 
 
+_DRAWER_ID_RE = re.compile(r"^[A-Za-z0-9_.:\-]{1,200}$")
+
+
+def _int_param(params: dict[str, list[str]], name: str, default: int) -> int:
+    raw = _param(params, name)
+    return default if raw is None else int(raw)
+
+
 def _default_wing() -> str | None:
     wings = mcp_server._context_wings()
     return wings[0] if wings else None
@@ -151,6 +159,30 @@ def _handle_api_get(handler: BaseHTTPRequestHandler, route: str, params: dict[st
         if room:
             args["room"] = room
         status, payload = _call_tool("mempalace_search", args)
+    elif route == "/api/drawers":
+        try:
+            args = {
+                "limit": _int_param(params, "limit", 20),
+                "offset": _int_param(params, "offset", 0),
+            }
+        except ValueError:
+            _json_response(handler, HTTPStatus.BAD_REQUEST, {"error": "limit/offset must be integers"})
+            return
+        wing = _param(params, "wing") or _default_wing()
+        if wing:
+            args["wing"] = wing
+        room = _param(params, "room")
+        if room:
+            args["room"] = room
+        status, payload = _call_tool("mempalace_list_drawers", args)
+    elif route.startswith("/api/drawers/"):
+        drawer_id = unquote(route[len("/api/drawers/"):])
+        if not _DRAWER_ID_RE.match(drawer_id):
+            _json_response(handler, HTTPStatus.BAD_REQUEST, {"error": "invalid drawer id"})
+            return
+        status, payload = _call_tool("mempalace_get_drawer", {"drawer_id": drawer_id})
+        if status == HTTPStatus.OK and isinstance(payload, dict) and str(payload.get("error", "")).startswith("Drawer not found"):
+            status = HTTPStatus.NOT_FOUND
     else:
         _empty_response(handler, HTTPStatus.NOT_FOUND)
         return

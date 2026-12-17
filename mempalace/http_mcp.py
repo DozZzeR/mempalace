@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -68,17 +69,26 @@ def _empty_response(handler: BaseHTTPRequestHandler, status: HTTPStatus) -> None
 _TOKEN_RE = re.compile(r"([?&]token=)[^&\s]*")
 
 
-def _query_token() -> str:
-    return os.environ.get("MEMPALACE_HTTP_QUERY_TOKEN", "").strip()
+def _query_secret() -> str:
+    return os.environ.get("MEMPALACE_HTTP_QUERY_SECRET", "").strip()
 
 
 def _query_authorized(params: dict[str, list[str]]) -> bool:
-    """Separate read-only token for GET /api/*. Disabled when not configured."""
-    expected = _query_token()
+    """Self-expiring read-only token for GET /api/*: ``<expiry-unix>.<hmac-sha256>``.
+
+    Issued by ops/scripts/gen-query-token.sh. Disabled when no secret is set.
+    """
+    secret = _query_secret()
     given = (params.get("token") or [""])[0]
-    if not expected or not given:
+    if not secret or not given:
         return False
-    return hmac.compare_digest(expected.encode("utf-8"), given.encode("utf-8"))
+    exp_text, dot, signature = given.partition(".")
+    if not dot or not exp_text.isdigit():
+        return False
+    expected = hmac.new(secret.encode("utf-8"), exp_text.encode("utf-8"), "sha256").hexdigest()
+    if not hmac.compare_digest(expected.encode("utf-8"), signature.encode("utf-8")):
+        return False
+    return int(exp_text) > time.time()
 
 
 def _param(params: dict[str, list[str]], name: str) -> str | None:

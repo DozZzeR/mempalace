@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import os
+import re
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 from . import mcp_server
 
@@ -62,15 +65,102 @@ def _empty_response(handler: BaseHTTPRequestHandler, status: HTTPStatus) -> None
     handler.end_headers()
 
 
+_TOKEN_RE = re.compile(r"([?&]token=)[^&\s]*")
+
+
+def _query_token() -> str:
+    return os.environ.get("MEMPALACE_HTTP_QUERY_TOKEN", "").strip()
+
+
+def _query_authorized(params: dict[str, list[str]]) -> bool:
+    """Separate read-only token for GET /api/*. Disabled when not configured."""
+    expected = _query_token()
+    given = (params.get("token") or [""])[0]
+    if not expected or not given:
+        return False
+    return hmac.compare_digest(expected.encode("utf-8"), given.encode("utf-8"))
+
+
+def _param(params: dict[str, list[str]], name: str) -> str | None:
+    value = (params.get(name) or [""])[0].strip()
+    return value or None
+
+
+def _call_tool(name: str, arguments: dict[str, Any]) -> tuple[HTTPStatus, Any]:
+    """Run an MCP tool through handle_request so wing/context rules still apply."""
+    response = mcp_server.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        }
+    )
+    if not response:
+        return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "no response"}
+    if "error" in response:
+        code = response["error"].get("code")
+        status = HTTPStatus.FORBIDDEN if code == mcp_server._ACCESS_FORBIDDEN_CODE else HTTPStatus.BAD_GATEWAY
+        return status, {"error": response["error"].get("message", "error")}
+    try:
+        text = response["result"]["content"][0]["text"]
+        return HTTPStatus.OK, json.loads(text)
+    except (KeyError, IndexError, TypeError, json.JSONDecodeError):
+        return HTTPStatus.OK, response.get("result")
+
+
+def _default_wing() -> str | None:
+    wings = mcp_server._context_wings()
+    return wings[0] if wings else None
+
+
+def _handle_api_get(handler: BaseHTTPRequestHandler, route: str, params: dict[str, list[str]]) -> None:
+    # Wrong or missing token: plain 200 with an empty body, reveals nothing.
+    if not _query_authorized(params):
+        _empty_response(handler, HTTPStatus.OK)
+        return
+    if route == "/api/status":
+        status, payload = _call_tool("mempalace_status", {})
+    elif route == "/api/wings":
+        status, payload = _call_tool("mempalace_list_wings", {})
+    elif route == "/api/search":
+        query = _param(params, "q")
+        if not query:
+            _json_response(handler, HTTPStatus.BAD_REQUEST, {"error": "q is required"})
+            return
+        try:
+            limit = int(_param(params, "limit") or "5")
+        except ValueError:
+            _json_response(handler, HTTPStatus.BAD_REQUEST, {"error": "limit must be an integer"})
+            return
+        args: dict[str, Any] = {"query": query, "limit": limit}
+        wing = _param(params, "wing") or _default_wing()
+        if wing:
+            args["wing"] = wing
+        room = _param(params, "room")
+        if room:
+            args["room"] = room
+        status, payload = _call_tool("mempalace_search", args)
+    else:
+        _empty_response(handler, HTTPStatus.NOT_FOUND)
+        return
+    _json_response(handler, status, payload)
+
+
 class MempalaceHttpMcpHandler(BaseHTTPRequestHandler):
     server_version = "MemPalaceHTTPMCP/1.0"
 
     def log_message(self, format: str, *args) -> None:  # noqa: A002
-        logger.info("%s - %s", self.address_string(), format % args)
+        message = _TOKEN_RE.sub(r"\1<hidden>", format % args)
+        logger.info("%s - %s", self.address_string(), message)
 
     def do_GET(self) -> None:
-        if self.path == "/healthz":
+        parts = urlsplit(self.path)
+        if parts.path == "/healthz":
             _json_response(self, HTTPStatus.OK, {"ok": True})
+            return
+        if parts.path.startswith("/api/"):
+            _handle_api_get(self, parts.path.rstrip("/"), parse_qs(parts.query))
             return
         _empty_response(self, HTTPStatus.NOT_FOUND)
 

@@ -73,19 +73,28 @@ def _query_secret() -> str:
     return os.environ.get("MEMPALACE_HTTP_QUERY_SECRET", "").strip()
 
 
-def _query_authorized(params: dict[str, list[str]]) -> bool:
-    """Self-expiring read-only token for GET /api/*: ``<expiry-unix>.<hmac-sha256>``.
+def _query_authorized(params: dict[str, list[str]], scope: str = "read") -> bool:
+    """Self-expiring tokens for GET /api/*, signed with MEMPALACE_HTTP_QUERY_SECRET.
 
+    read  token: ``<expiry-unix>.<hmac>``        (hmac over "<expiry>")
+    write token: ``w.<expiry-unix>.<hmac>``      (hmac over "w.<expiry>")
+    A read token never works on write routes and vice versa.
     Issued by ops/scripts/gen-query-token.sh. Disabled when no secret is set.
     """
     secret = _query_secret()
     given = (params.get("token") or [""])[0]
     if not secret or not given:
         return False
-    exp_text, dot, signature = given.partition(".")
-    if not dot or not exp_text.isdigit():
+    parts = given.split(".")
+    if scope == "write" and len(parts) == 3 and parts[0] == "w":
+        exp_text, signature, payload = parts[1], parts[2], f"w.{parts[1]}"
+    elif scope == "read" and len(parts) == 2:
+        exp_text, signature, payload = parts[0], parts[1], parts[0]
+    else:
         return False
-    expected = hmac.new(secret.encode("utf-8"), exp_text.encode("utf-8"), "sha256").hexdigest()
+    if not exp_text.isdigit():
+        return False
+    expected = hmac.new(secret.encode("utf-8"), payload.encode("utf-8"), "sha256").hexdigest()
     if not hmac.compare_digest(expected.encode("utf-8"), signature.encode("utf-8")):
         return False
     return int(exp_text) > time.time()
@@ -119,6 +128,59 @@ def _call_tool(name: str, arguments: dict[str, Any]) -> tuple[HTTPStatus, Any]:
         return HTTPStatus.OK, response.get("result")
 
 
+_MAX_WRITE_CHARS = 20000
+
+
+def _raw_param(params: dict[str, list[str]], name: str) -> str | None:
+    values = params.get(name)
+    return values[0] if values and values[0] != "" else None
+
+
+def _writable_wing(wing: str | None) -> bool:
+    """Writes are limited to the wings in MEMPALACE_CONTEXT_WINGS."""
+    return bool(wing) and wing in mcp_server._context_wings()
+
+
+def _handle_api_write(handler: BaseHTTPRequestHandler, route: str, params: dict[str, list[str]]) -> None:
+    if route == "/api/write/add":
+        wing, room, content = _param(params, "wing"), _param(params, "room"), _raw_param(params, "content")
+        if not (wing and room and content):
+            _json_response(handler, HTTPStatus.BAD_REQUEST, {"error": "wing, room and content are required"})
+            return
+        if len(content) > _MAX_WRITE_CHARS:
+            _json_response(handler, HTTPStatus.BAD_REQUEST, {"error": f"content exceeds {_MAX_WRITE_CHARS} chars"})
+            return
+        if not _writable_wing(wing):
+            _json_response(handler, HTTPStatus.FORBIDDEN, {"error": f"writes are not allowed in wing '{wing}'"})
+            return
+        args: dict[str, Any] = {"wing": wing, "room": room, "content": content, "added_by": "http-api"}
+        hall = _param(params, "hall")
+        if hall:
+            args["hall"] = hall
+        status, payload = _call_tool("mempalace_add_drawer", args)
+    elif route.startswith("/api/write/update/"):
+        drawer_id = unquote(route[len("/api/write/update/"):])
+        content = _raw_param(params, "content")
+        if not _DRAWER_ID_RE.match(drawer_id) or not content:
+            _json_response(handler, HTTPStatus.BAD_REQUEST, {"error": "valid drawer id and content are required"})
+            return
+        if len(content) > _MAX_WRITE_CHARS:
+            _json_response(handler, HTTPStatus.BAD_REQUEST, {"error": f"content exceeds {_MAX_WRITE_CHARS} chars"})
+            return
+        st, existing = _call_tool("mempalace_get_drawer", {"drawer_id": drawer_id})
+        if st != HTTPStatus.OK or "error" in (existing or {}):
+            _json_response(handler, HTTPStatus.NOT_FOUND, {"error": f"Drawer not found: {drawer_id}"})
+            return
+        if not _writable_wing(existing.get("wing")):
+            _json_response(handler, HTTPStatus.FORBIDDEN, {"error": "writes are not allowed in this wing"})
+            return
+        status, payload = _call_tool("mempalace_update_drawer", {"drawer_id": drawer_id, "content": content})
+    else:
+        _empty_response(handler, HTTPStatus.NOT_FOUND)
+        return
+    _json_response(handler, status, payload)
+
+
 _DRAWER_ID_RE = re.compile(r"^[A-Za-z0-9_.:\-]{1,200}$")
 
 
@@ -134,8 +196,12 @@ def _default_wing() -> str | None:
 
 def _handle_api_get(handler: BaseHTTPRequestHandler, route: str, params: dict[str, list[str]]) -> None:
     # Wrong or missing token: plain 200 with an empty body, reveals nothing.
-    if not _query_authorized(params):
+    is_write = route.startswith("/api/write/")
+    if not _query_authorized(params, "write" if is_write else "read"):
         _empty_response(handler, HTTPStatus.OK)
+        return
+    if is_write:
+        _handle_api_write(handler, route, params)
         return
     if route == "/api/status":
         status, payload = _call_tool("mempalace_status", {})

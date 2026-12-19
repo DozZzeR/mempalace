@@ -40,15 +40,38 @@ def _http_path() -> str:
     return path
 
 
-def _bearer_token() -> str:
-    return os.environ.get("MEMPALACE_HTTP_BEARER_TOKEN", "").strip()
+_SECRET_FILE_UNREADABLE = object()
+
+
+def _secret(name: str):
+    """Secret from NAME_FILE (re-read on every request, so rotation needs no restart) or NAME.
+
+    Returns _SECRET_FILE_UNREADABLE when a file is configured but missing or empty:
+    callers must then deny everything instead of falling back to "no secret".
+    """
+    path = os.environ.get(f"{name}_FILE", "").strip()
+    if path:
+        try:
+            with open(path, encoding="utf-8") as handle:
+                value = handle.read().strip()
+        except OSError:
+            return _SECRET_FILE_UNREADABLE
+        return value or _SECRET_FILE_UNREADABLE
+    return os.environ.get(name, "").strip()
+
+
+def _bearer_token():
+    return _secret("MEMPALACE_HTTP_BEARER_TOKEN")
 
 
 def _authorized(headers) -> bool:
     token = _bearer_token()
+    if token is _SECRET_FILE_UNREADABLE:
+        return False
     if not token:
         return True
-    return headers.get("Authorization", "") == f"Bearer {token}"
+    given = headers.get("Authorization", "")
+    return hmac.compare_digest(given.encode("utf-8"), f"Bearer {token}".encode("utf-8"))
 
 
 def _json_response(handler: BaseHTTPRequestHandler, status: HTTPStatus, payload: Any) -> None:
@@ -69,8 +92,8 @@ def _empty_response(handler: BaseHTTPRequestHandler, status: HTTPStatus) -> None
 _TOKEN_RE = re.compile(r"([?&]token=)[^&\s]*")
 
 
-def _query_secret() -> str:
-    return os.environ.get("MEMPALACE_HTTP_QUERY_SECRET", "").strip()
+def _query_secret():
+    return _secret("MEMPALACE_HTTP_QUERY_SECRET")
 
 
 def _query_authorized(params: dict[str, list[str]], scope: str = "read") -> bool:
@@ -83,7 +106,7 @@ def _query_authorized(params: dict[str, list[str]], scope: str = "read") -> bool
     """
     secret = _query_secret()
     given = (params.get("token") or [""])[0]
-    if not secret or not given:
+    if secret is _SECRET_FILE_UNREADABLE or not secret or not given:
         return False
     parts = given.split(".")
     if scope == "write" and len(parts) == 3 and parts[0] == "w":

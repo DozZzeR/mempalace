@@ -148,3 +148,69 @@ def test_mcp_entrypoint_delegates_to_http_transport(monkeypatch):
     mcp_server.main()
 
     assert called == ["http"]
+
+
+def _call(http_mcp, monkeypatch, headers):
+    monkeypatch.setattr(
+        http_mcp.mcp_server,
+        "handle_request",
+        lambda request: {"jsonrpc": "2.0", "id": request["id"], "result": {"ok": True}},
+    )
+    server = http_mcp.create_server("127.0.0.1", 0)
+    thread = _serve(server)
+    try:
+        status, _ = _request(
+            server, "POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, headers
+        )
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+    return status
+
+
+def test_bearer_from_file_is_reread_so_rotation_needs_no_restart(monkeypatch, tmp_path):
+    key_file = tmp_path / "bearer"
+    key_file.write_text("first\n")
+    monkeypatch.setenv("MEMPALACE_HTTP_BEARER_TOKEN_FILE", str(key_file))
+    monkeypatch.delenv("MEMPALACE_HTTP_BEARER_TOKEN", raising=False)
+    monkeypatch.setenv("MEMPALACE_HTTP_PATH", "/mcp")
+    from mempalace import http_mcp
+
+    assert _call(http_mcp, monkeypatch, {"Authorization": "Bearer first"}) == 200
+    key_file.write_text("second\n")
+    assert _call(http_mcp, monkeypatch, {"Authorization": "Bearer first"}) == 401
+    assert _call(http_mcp, monkeypatch, {"Authorization": "Bearer second"}) == 200
+
+
+def test_unreadable_or_empty_bearer_file_denies_everything(monkeypatch, tmp_path):
+    monkeypatch.delenv("MEMPALACE_HTTP_BEARER_TOKEN", raising=False)
+    monkeypatch.setenv("MEMPALACE_HTTP_PATH", "/mcp")
+    from mempalace import http_mcp
+
+    monkeypatch.setenv("MEMPALACE_HTTP_BEARER_TOKEN_FILE", str(tmp_path / "missing"))
+    assert _call(http_mcp, monkeypatch, {}) == 401
+    assert _call(http_mcp, monkeypatch, {"Authorization": "Bearer "}) == 401
+    empty = tmp_path / "empty"
+    empty.write_text("\n")
+    monkeypatch.setenv("MEMPALACE_HTTP_BEARER_TOKEN_FILE", str(empty))
+    assert _call(http_mcp, monkeypatch, {}) == 401
+
+
+def test_query_secret_from_file_rotates_and_fails_closed(monkeypatch, tmp_path):
+    import hmac as hmac_module
+    import time
+
+    from mempalace import http_mcp
+
+    secret_file = tmp_path / "query"
+    secret_file.write_text("one\n")
+    monkeypatch.setenv("MEMPALACE_HTTP_QUERY_SECRET_FILE", str(secret_file))
+    exp = str(int(time.time()) + 600)
+    sig = hmac_module.new(b"one", exp.encode(), "sha256").hexdigest()
+    params = {"token": [f"{exp}.{sig}"]}
+    assert http_mcp._query_authorized(params) is True
+    secret_file.write_text("two\n")
+    assert http_mcp._query_authorized(params) is False
+    secret_file.unlink()
+    assert http_mcp._query_authorized(params) is False

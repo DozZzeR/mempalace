@@ -3679,9 +3679,27 @@ def _is_prompt_allowed(prompt_name: str, arguments: dict | None = None) -> bool:
     return True
 
 
+def _custom_guide_text() -> str | None:
+    """Replacement guide from MEMPALACE_GUIDE_FILE (read on every call), if configured and non-empty."""
+    path = os.environ.get("MEMPALACE_GUIDE_FILE", "").strip()
+    if not path:
+        return None
+    try:
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read().strip()
+    except OSError:
+        return None
+    return text or None
+
+
 def _operating_guide_text() -> str:
+    custom = _custom_guide_text()
+    if custom:
+        return custom
     wings = _context_wings()
     wing_line = ", ".join(wings) if wings else "(not configured)"
+    if "*" in wings:
+        wing_line = "any wing"
     require_line = (
         "Treat the listed wings as mandatory for scoped read/write work."
         if _context_require_wing()

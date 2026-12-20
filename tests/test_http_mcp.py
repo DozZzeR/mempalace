@@ -214,3 +214,31 @@ def test_query_secret_from_file_rotates_and_fails_closed(monkeypatch, tmp_path):
     assert http_mcp._query_authorized(params) is False
     secret_file.unlink()
     assert http_mcp._query_authorized(params) is False
+
+
+def test_wildcard_context_wing_allows_any_write_and_has_no_default_search_wing(monkeypatch):
+    from mempalace import http_mcp
+
+    monkeypatch.setenv("MEMPALACE_CONTEXT_WINGS", "*")
+    assert http_mcp._writable_wing("anything") is True
+    assert http_mcp._writable_wing("") is False
+    assert http_mcp._default_wing() is None
+    monkeypatch.setenv("MEMPALACE_CONTEXT_WINGS", "projects")
+    assert http_mcp._writable_wing("other") is False
+    assert http_mcp._default_wing() == "projects"
+
+
+def test_guide_file_replaces_operating_guide_and_wildcard_is_described(monkeypatch, tmp_path):
+    from mempalace import mcp_server
+
+    monkeypatch.setenv("MEMPALACE_CONTEXT_WINGS", "*")
+    monkeypatch.delenv("MEMPALACE_GUIDE_FILE", raising=False)
+    assert "Allowed/default wings: any wing" in mcp_server._operating_guide_text()
+    guide = tmp_path / "guide.md"
+    guide.write_text("Neutral guide.\n")
+    monkeypatch.setenv("MEMPALACE_GUIDE_FILE", str(guide))
+    assert mcp_server._operating_guide_text() == "Neutral guide."
+    guide.write_text("\n")
+    assert "MemPalace operating guide." in mcp_server._operating_guide_text()
+    guide.unlink()
+    assert "MemPalace operating guide." in mcp_server._operating_guide_text()

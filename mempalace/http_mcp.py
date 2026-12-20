@@ -160,8 +160,9 @@ def _raw_param(params: dict[str, list[str]], name: str) -> str | None:
 
 
 def _writable_wing(wing: str | None) -> bool:
-    """Writes are limited to the wings in MEMPALACE_CONTEXT_WINGS."""
-    return bool(wing) and wing in mcp_server._context_wings()
+    """Writes are limited to the wings in MEMPALACE_CONTEXT_WINGS ("*" allows any wing)."""
+    wings = mcp_server._context_wings()
+    return bool(wing) and ("*" in wings or wing in wings)
 
 
 def _handle_api_write(handler: BaseHTTPRequestHandler, route: str, params: dict[str, list[str]]) -> None:
@@ -214,7 +215,7 @@ def _int_param(params: dict[str, list[str]], name: str, default: int) -> int:
 
 def _default_wing() -> str | None:
     wings = mcp_server._context_wings()
-    return wings[0] if wings else None
+    return wings[0] if wings and wings[0] != "*" else None
 
 
 def _handle_api_get(handler: BaseHTTPRequestHandler, route: str, params: dict[str, list[str]]) -> None:
